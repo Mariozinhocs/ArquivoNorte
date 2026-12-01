@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     ArquivoNorte - Squad A-Team
     Busca inteligente de arquivos na sua rede.
@@ -45,6 +45,35 @@ $scriptDir = if (![string]::IsNullOrEmpty($PSScriptRoot)) {
     [System.AppDomain]::CurrentDomain.BaseDirectory.TrimEnd('\')
 } else { 
     (Get-Location).Path 
+}
+
+# ==============================================================================
+# HELPERS DE BUSCA NORMALIZADA (INSENSIVEL A ACENTOS E MULTIPLAS PALAVRAS)
+# ==============================================================================
+function Remove-Diacritics([string]$text) {
+    if ([string]::IsNullOrEmpty($text)) { return "" }
+    $normalized = $text.Normalize([System.Text.NormalizationForm]::FormD)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($c in $normalized.ToCharArray()) {
+        if ([System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($c) -ne [System.Globalization.UnicodeCategory]::NonSpacingMark) {
+            [void]$sb.Append($c)
+        }
+    }
+    return $sb.ToString()
+}
+
+function Split-SearchTerms([string]$query) {
+    if ([string]::IsNullOrWhiteSpace($query)) { return @() }
+    return @((Remove-Diacritics $query).ToLowerInvariant() -split '\s+' | Where-Object { $_ -ne '' })
+}
+
+function Test-NameMatchesTerms([string]$fileName, [string[]]$searchWords) {
+    if ($null -eq $searchWords -or $searchWords.Count -eq 0) { return $true }
+    $cleanName = (Remove-Diacritics $fileName).ToLowerInvariant()
+    foreach ($w in $searchWords) {
+        if (!$cleanName.Contains($w)) { return $false }
+    }
+    return $true
 }
 
 # ==============================================================================
@@ -199,13 +228,18 @@ if (![string]::IsNullOrWhiteSpace($TermoBusca) -or $NoGui) {
     Write-Host ""
 
     $resultadosEncontrados = 0
+    $cliSearchWords = Split-SearchTerms $TermoBusca
+    $cliExtFilter = if ($Extensao -and $Extensao -ne "*") { "." + $Extensao.TrimStart('.').ToLowerInvariant() } else { $null }
 
     foreach ($dir in $Diretorios) {
-        if (Test-Path $dir) {
-            $resultados = Get-ChildItem -Path $dir -Filter "*$TermoBusca*.$Extensao" -Recurse -ErrorAction SilentlyContinue | Where-Object { !($_.PSIsContainer) }
+        if (Test-Path -LiteralPath $dir) {
+            $resultados = Get-ChildItem -LiteralPath $dir -File -Recurse -ErrorAction SilentlyContinue
             
             if ($resultados) {
                 foreach ($arquivo in $resultados) {
+                    if ($cliExtFilter -and $arquivo.Extension.ToLowerInvariant() -ne $cliExtFilter) { continue }
+                    if (!(Test-NameMatchesTerms $arquivo.Name $cliSearchWords)) { continue }
+
                     $resultadosEncontrados++
                     Write-Host "[$($arquivo.LastWriteTime.ToString('dd/MM/yyyy HH:mm'))] " -NoNewline -ForegroundColor DarkGray
                     Write-Host $arquivo.Name -ForegroundColor Green
@@ -1056,7 +1090,7 @@ $btnBrowse.Add_Click({
     $dialog.ShowNewFolderButton = $false
 
     $firstPath = ($txtDirectory.Text -split ';')[0].Trim()
-    if (Test-Path $firstPath) {
+    if (![string]::IsNullOrWhiteSpace($firstPath) -and (Test-Path -LiteralPath $firstPath)) {
         $dialog.SelectedPath = $firstPath
     }
 
@@ -1124,9 +1158,10 @@ $ExecutarBusca = {
 
     $totalEncontrados = 0
     $pastasInacessiveis = @()
+    $searchWords = Split-SearchTerms $termo
 
     foreach ($dir in $diretorios) {
-        if (!(Test-Path $dir)) {
+        if (!(Test-Path -LiteralPath $dir)) {
             $pastasInacessiveis += $dir
             continue
         }
@@ -1135,19 +1170,13 @@ $ExecutarBusca = {
         [System.Windows.Forms.Application]::DoEvents()
 
         $gciParams = @{
-            Path        = $dir
+            LiteralPath = $dir
             File        = $true
             ErrorAction = "SilentlyContinue"
         }
 
         if ($recursivo) {
             $gciParams["Recurse"] = $true
-        }
-
-        if ([string]::IsNullOrWhiteSpace($termo)) {
-            $gciParams["Filter"] = "*.*"
-        } else {
-            $gciParams["Filter"] = "*$termo*.*"
         }
 
         $arquivos = Get-ChildItem @gciParams
@@ -1158,6 +1187,10 @@ $ExecutarBusca = {
                     if ($extensoesValidas -notcontains $arq.Extension.ToLower()) {
                         continue
                     }
+                }
+
+                if (!(Test-NameMatchesTerms $arq.Name $searchWords)) {
+                    continue
                 }
 
                 $totalEncontrados++
@@ -1224,7 +1257,7 @@ $txtDirectory.Add_KeyDown({
 $AbrirArquivoSelecionado = {
     $sel = $lstResults.SelectedItem
     if ($sel -and $sel.FullName) {
-        if (Test-Path $sel.FullName) {
+        if (Test-Path -LiteralPath $sel.FullName) {
             Start-Process -FilePath $sel.FullName
         } else {
             [System.Windows.MessageBox]::Show("O arquivo selecionado nao foi encontrado no caminho especificado.", "Arquivo Inacessivel", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning)
@@ -1237,9 +1270,9 @@ $AbrirArquivoSelecionado = {
 $AbrirPastaSelecionada = {
     $sel = $lstResults.SelectedItem
     if ($sel -and $sel.FullName) {
-        if (Test-Path $sel.FullName) {
+        if (Test-Path -LiteralPath $sel.FullName) {
             Start-Process "explorer.exe" -ArgumentList "/select,`"$($sel.FullName)`""
-        } elseif (Test-Path $sel.DirectoryName) {
+        } elseif (Test-Path -LiteralPath $sel.DirectoryName) {
             Start-Process "explorer.exe" -ArgumentList "`"$($sel.DirectoryName)`""
         } else {
             [System.Windows.MessageBox]::Show("A pasta selecionada nao esta acessivel no momento.", "Pasta Inacessivel", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning)
