@@ -555,9 +555,16 @@ if ($activeLic -eq $null -or !$activeLic.IsValid -or $activeLic.IsExpired) {
                     <CheckBox Name="chkRecursive" Content="Subpastas" IsChecked="True" Foreground="#E2E8F0" FontSize="12" VerticalAlignment="Center" Cursor="Hand" />
                 </StackPanel>
 
-                <Button Name="btnSearch" Grid.Column="3" VerticalAlignment="Bottom" Height="34" Padding="22,0"
-                        Background="#06B6D4" Foreground="#082F49" FontWeight="Bold" FontSize="13" BorderThickness="0"
-                        Content="PESQUISAR" Cursor="Hand" />
+                <Grid Grid.Column="3" VerticalAlignment="Bottom">
+                    <Button Name="btnSearch" Height="34" Padding="22,0"
+                            Background="#06B6D4" Foreground="#082F49" FontWeight="Bold" FontSize="13" BorderThickness="0"
+                            Content="PESQUISAR" Cursor="Hand" />
+                    <Button Name="btnStop" Height="34" Padding="18,0"
+                            Background="#DC2626" Foreground="#FFFFFF" FontWeight="Bold" FontSize="13"
+                            BorderBrush="#EF4444" BorderThickness="1"
+                            Content="INTERROMPER" Cursor="Hand" Visibility="Collapsed"
+                            ToolTip="Interromper a busca em andamento (Esc)" />
+                </Grid>
             </Grid>
         </Border>
 
@@ -566,17 +573,23 @@ if ($activeLic -eq $null -or !$activeLic.IsValid -or $activeLic.IsExpired) {
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
                 <!-- STATUS E CONTAGEM -->
-                <DockPanel Grid.Row="0" Margin="4,0,4,8">
-                    <TextBlock Name="txtResultCount" DockPanel.Dock="Right" Text="0 arquivo(s) encontrado(s)" FontSize="12" FontWeight="Bold" Foreground="#38BDF8" />
-                    <TextBlock Name="txtStatus" Text="Pronto. Aponte o diretorio e pesquise." FontSize="12" Foreground="#94A3B8" />
+                <DockPanel Grid.Row="0" Margin="4,0,4,6">
+                    <TextBlock Name="txtResultCount" DockPanel.Dock="Right" Margin="12,0,0,0" Text="0 arquivo(s) encontrado(s)" FontSize="12" FontWeight="Bold" Foreground="#38BDF8" />
+                    <TextBlock Name="txtStatus" Text="Pronto. Aponte o diretorio e pesquise." FontSize="12" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" />
                 </DockPanel>
 
+                <!-- BARRA DE PROGRESSO ANIMADA DURANTE A BUSCA -->
+                <ProgressBar Name="pbSearch" Grid.Row="1" Height="4" IsIndeterminate="True"
+                             Background="#0F1013" Foreground="#06B6D4" BorderThickness="0"
+                             Margin="2,0,2,8" Visibility="Collapsed" />
+
                 <!-- LISTAGEM COM TEMPLATE DE ALTO CONTRASTE -->
-                <ListView Name="lstResults" Grid.Row="1"
+                <ListView Name="lstResults" Grid.Row="2"
                           Background="#0F1013" Foreground="#F8FAFC" BorderBrush="#2C2F36" BorderThickness="1">
                     <ListView.Resources>
                         <SolidColorBrush x:Key="{x:Static SystemColors.HighlightBrushKey}" Color="#0369A1" />
@@ -670,8 +683,10 @@ $txtSearch           = $window.FindName("txtSearch")
 $cmbExtension        = $window.FindName("cmbExtension")
 $chkRecursive        = $window.FindName("chkRecursive")
 $btnSearch           = $window.FindName("btnSearch")
+$btnStop             = $window.FindName("btnStop")
 
 $lstResults          = $window.FindName("lstResults")
+$pbSearch            = $window.FindName("pbSearch")
 $txtResultCount      = $window.FindName("txtResultCount")
 $txtStatus           = $window.FindName("txtStatus")
 
@@ -1124,9 +1139,168 @@ function Format-FileSizeLocal([long]$bytes) {
 }
 
 # ==============================================================================
-# LOGICA DE BUSCA
+# LOGICA DE BUSCA ASSINCRONA COM INTERRUPCAO EM TEMPO REAL
 # ==============================================================================
+$script:brushConverter     = New-Object System.Windows.Media.BrushConverter
+$script:brushStatusNormal  = $script:brushConverter.ConvertFromString("#94A3B8")
+$script:brushStatusActive  = $script:brushConverter.ConvertFromString("#38BDF8")
+$script:brushStatusWarning = $script:brushConverter.ConvertFromString("#F59E0B")
+$script:brushStatusSuccess = $script:brushConverter.ConvertFromString("#10B981")
+
+$script:isSearching        = $false
+$script:currentSearchId    = 0
+$script:searchTotalFound   = 0
+$script:searchDirsCount    = 0
+$script:searchStopwatch    = [System.Diagnostics.Stopwatch]::new()
+$script:activeSearchSync   = $null
+$script:activeSearchJob    = $null
+$script:pendingCleanups    = New-Object System.Collections.Generic.List[hashtable]
+
+$script:searchTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:searchTimer.Interval = [TimeSpan]::FromMilliseconds(60)
+
+function Apply-ActiveSort {
+    if (![string]::IsNullOrEmpty($script:lastSortProperty)) {
+        $view = [System.Windows.Data.CollectionViewSource]::GetDefaultView($lstResults.Items)
+        if ($view) {
+            $view.SortDescriptions.Clear()
+            $view.SortDescriptions.Add([System.ComponentModel.SortDescription]::new($script:lastSortProperty, $script:lastSortDirection))
+            $view.Refresh()
+        }
+    }
+}
+
+function Sweep-CompletedSearchJobs([bool]$forceStopAll = $false) {
+    for ($i = $script:pendingCleanups.Count - 1; $i -ge 0; $i--) {
+        $job = $script:pendingCleanups[$i]
+        if ($forceStopAll -and !$job.Handle.IsCompleted) {
+            try { $job.Ps.BeginStop($null, $null) | Out-Null } catch {}
+        }
+        if ($forceStopAll -or $job.Handle.IsCompleted) {
+            try { $job.Ps.Dispose() } catch {}
+            try { $job.Rs.Close(); $job.Rs.Dispose() } catch {}
+            $script:pendingCleanups.RemoveAt($i)
+        }
+    }
+}
+
+function Set-SearchUiState([bool]$searching) {
+    $script:isSearching = $searching
+    if ($searching) {
+        $btnSearch.Visibility = [System.Windows.Visibility]::Collapsed
+        $btnStop.Visibility   = [System.Windows.Visibility]::Visible
+        $pbSearch.Visibility  = [System.Windows.Visibility]::Visible
+    } else {
+        $pbSearch.Visibility  = [System.Windows.Visibility]::Collapsed
+        $btnStop.Visibility   = [System.Windows.Visibility]::Collapsed
+        $btnSearch.Visibility = [System.Windows.Visibility]::Visible
+        $btnSearch.IsEnabled  = $true
+        $btnSearch.Content    = "PESQUISAR"
+    }
+}
+
+function Drain-SearchQueue([hashtable]$sync, [int]$maxBatch = 250) {
+    if ($null -eq $sync -or $null -eq $sync.Queue) { return }
+    $processed = 0
+    $item = $null
+    while ($processed -lt $maxBatch -and $sync.Queue.TryDequeue([ref]$item)) {
+        $script:searchTotalFound++
+        $lstResults.Items.Add($item) | Out-Null
+        $processed++
+    }
+    if ($processed -gt 0) {
+        $txtResultCount.Text = "$($script:searchTotalFound) arquivo(s) encontrado(s)"
+    }
+}
+
+$script:searchTimer.Add_Tick({
+    Sweep-CompletedSearchJobs $false
+
+    $sync = $script:activeSearchSync
+    if ($null -eq $sync -or $sync.SearchId -ne $script:currentSearchId) {
+        $script:searchTimer.Stop()
+        return
+    }
+
+    if ($script:activeSearchJob -ne $null -and $script:activeSearchJob.Handle.IsCompleted -and $sync.IsRunning) {
+        if ($script:activeSearchJob.Ps.InvocationStateInfo.State -eq 'Failed' -and $script:activeSearchJob.Ps.InvocationStateInfo.Reason) {
+            $sync.ErrorMessage = $script:activeSearchJob.Ps.InvocationStateInfo.Reason.Message
+        } elseif ($script:activeSearchJob.Ps.Streams.Error.Count -gt 0) {
+            $sync.ErrorMessage = $script:activeSearchJob.Ps.Streams.Error[0].ToString()
+        }
+        $sync.IsRunning = $false
+    }
+
+    Drain-SearchQueue $sync 250
+
+    $elapsedSec = [math]::Floor($script:searchStopwatch.Elapsed.TotalSeconds)
+    if ($sync.IsRunning) {
+        $dirAtual = if (![string]::IsNullOrWhiteSpace($sync.CurrentDir)) { $sync.CurrentDir } else { "Preparando leitura..." }
+        $txtStatus.Foreground = $script:brushStatusActive
+        $txtStatus.Text = "Buscando ($($elapsedSec)s) | $($sync.ScannedDirs) pastas | $($sync.ScannedFiles) arquivos analisados | $dirAtual"
+        return
+    }
+
+    Drain-SearchQueue $sync ([int]::MaxValue)
+    $script:searchTimer.Stop()
+    $script:searchStopwatch.Stop()
+
+    if ($script:activeSearchJob -ne $null) {
+        $script:pendingCleanups.Add($script:activeSearchJob)
+        $script:activeSearchJob = $null
+    }
+    $script:activeSearchSync = $null
+    Sweep-CompletedSearchJobs $false
+
+    Apply-ActiveSort
+    Set-SearchUiState $false
+    $txtResultCount.Text = "$($script:searchTotalFound) arquivo(s) encontrado(s)"
+
+    $tempoTotal = "{0:N1}s" -f $script:searchStopwatch.Elapsed.TotalSeconds
+    if (![string]::IsNullOrWhiteSpace($sync.ErrorMessage)) {
+        $txtStatus.Foreground = $script:brushStatusWarning
+        $txtStatus.Text = "Erro durante a busca: $($sync.ErrorMessage)"
+    } elseif ($sync.InaccessibleCount -gt 0) {
+        $txtStatus.Foreground = $script:brushStatusWarning
+        $txtStatus.Text = "Busca concluida em $tempoTotal ($($script:searchTotalFound) encontrados, $($sync.ScannedFiles) lidos). Aviso: $($sync.InaccessibleCount) pasta(s) nao acessivel(is)."
+    } else {
+        $txtStatus.Foreground = $script:brushStatusSuccess
+        $txtStatus.Text = "Busca concluida em $tempoTotal ($($sync.ScannedDirs) pastas e $($sync.ScannedFiles) arquivos analisados)."
+    }
+})
+
+$InterromperBusca = {
+    if (!$script:isSearching) { return }
+
+    $script:currentSearchId++
+    $script:searchTimer.Stop()
+    $script:searchStopwatch.Stop()
+
+    $scannedInfo = ""
+    if ($script:activeSearchSync -ne $null) {
+        $script:activeSearchSync.CancelRequested = $true
+        Drain-SearchQueue $script:activeSearchSync 500
+        $scannedInfo = " ($($script:activeSearchSync.ScannedFiles) analisados)"
+        $script:activeSearchSync = $null
+    }
+
+    if ($script:activeSearchJob -ne $null) {
+        try { $script:activeSearchJob.Ps.BeginStop($null, $null) | Out-Null } catch {}
+        $script:pendingCleanups.Add($script:activeSearchJob)
+        $script:activeSearchJob = $null
+    }
+
+    Apply-ActiveSort
+    Set-SearchUiState $false
+
+    $txtResultCount.Text = "$($script:searchTotalFound) arquivo(s) encontrado(s)"
+    $txtStatus.Foreground = $script:brushStatusWarning
+    $txtStatus.Text = "Busca interrompida pelo usuario: $($script:searchTotalFound) arquivo(s) mantido(s)$scannedInfo."
+}
+
 $ExecutarBusca = {
+    if ($script:isSearching) { return }
+
     $termo = $txtSearch.Text.Trim()
     $dirRaw = $txtDirectory.Text.Trim()
 
@@ -1135,8 +1309,8 @@ $ExecutarBusca = {
         return
     }
 
-    $diretorios = $dirRaw -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }
-    $recursivo = $chkRecursive.IsChecked
+    $diretorios = @($dirRaw -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    $recursivo = [bool]$chkRecursive.IsChecked
 
     # Filtro de extensoes
     $selectedCmb = $cmbExtension.Text
@@ -1148,94 +1322,163 @@ $ExecutarBusca = {
         default { $null }
     }
 
-    # Bloqueia o botao enquanto busca
-    $btnSearch.IsEnabled = $false
-    $btnSearch.Content = "BUSCANDO..."
+    Sweep-CompletedSearchJobs $false
+    $script:currentSearchId++
+    $searchId = $script:currentSearchId
+    $script:searchTotalFound = 0
+    $script:searchDirsCount  = $diretorios.Count
+
     $lstResults.Items.Clear()
-    $txtStatus.Text = "Iniciando varredura..."
-    $txtResultCount.Text = "Pesquisando..."
-    [System.Windows.Forms.Application]::DoEvents()
+    $txtStatus.Foreground = $script:brushStatusActive
+    $txtStatus.Text = "Iniciando varredura (0s)..."
+    $txtResultCount.Text = "0 arquivo(s) encontrado(s)"
+    $script:searchStopwatch.Restart()
+    Set-SearchUiState $true
 
-    $totalEncontrados = 0
-    $pastasInacessiveis = @()
     $searchWords = Split-SearchTerms $termo
+    $baseWorkDir = (Get-Location).Path
 
-    foreach ($dir in $diretorios) {
-        if (!(Test-Path -LiteralPath $dir)) {
-            $pastasInacessiveis += $dir
+    $sync = [hashtable]::Synchronized(@{
+        SearchId          = $searchId
+        CancelRequested   = $false
+        IsRunning         = $true
+        CurrentDir        = ""
+        ScannedDirs       = 0
+        ScannedFiles      = 0
+        InaccessibleCount = 0
+        Queue             = [System.Collections.Concurrent.ConcurrentQueue[psobject]]::new()
+        ErrorMessage      = ""
+    })
+    $script:activeSearchSync = $sync
+
+    $workerParamHeader = @'
+param(
+    [string[]]$Diretorios,
+    [bool]$Recursivo,
+    [string[]]$SearchWords,
+    [string[]]$ExtensoesValidas,
+    [string]$BaseWorkDir,
+    [hashtable]$Sync
+)
+'@
+
+    $helperDefs = @(
+        "function Remove-Diacritics { $((Get-Command Remove-Diacritics).Definition) }",
+        "function Split-SearchTerms { $((Get-Command Split-SearchTerms).Definition) }",
+        "function Test-NameMatchesTerms { $((Get-Command Test-NameMatchesTerms).Definition) }",
+        "function Format-FileSizeLocal { $((Get-Command Format-FileSizeLocal).Definition) }"
+    ) -join "`r`n"
+
+    $workerBody = @'
+try {
+    $visitedDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($rawDir in $Diretorios) {
+        if ($Sync.CancelRequested) { break }
+
+        $rootDir = if ($rawDir -eq ".") { $BaseWorkDir } else { $rawDir }
+        if (![System.IO.Directory]::Exists($rootDir)) {
+            $Sync.InaccessibleCount++
             continue
         }
 
-        $txtStatus.Text = "Consultando em: $dir"
-        [System.Windows.Forms.Application]::DoEvents()
+        $dirStack = [System.Collections.Generic.Stack[string]]::new()
+        $dirStack.Push($rootDir)
 
-        $gciParams = @{
-            LiteralPath = $dir
-            File        = $true
-            ErrorAction = "SilentlyContinue"
-        }
+        while ($dirStack.Count -gt 0) {
+            if ($Sync.CancelRequested) { break }
 
-        if ($recursivo) {
-            $gciParams["Recurse"] = $true
-        }
+            $currentDir = $dirStack.Pop()
+            if (!$visitedDirs.Add($currentDir)) { continue }
 
-        $arquivos = Get-ChildItem @gciParams
+            $Sync.ScannedDirs++
+            $Sync.CurrentDir = $currentDir
 
-        if ($arquivos) {
-            foreach ($arq in $arquivos) {
-                if ($extensoesValidas -ne $null) {
-                    if ($extensoesValidas -notcontains $arq.Extension.ToLower()) {
-                        continue
+            try {
+                foreach ($filePath in [System.IO.Directory]::EnumerateFiles($currentDir)) {
+                    if ($Sync.CancelRequested) { break }
+                    $Sync.ScannedFiles++
+
+                    if ($null -ne $ExtensoesValidas) {
+                        $ext = [System.IO.Path]::GetExtension($filePath).ToLowerInvariant()
+                        if ($ExtensoesValidas -notcontains $ext) { continue }
                     }
-                }
 
-                if (!(Test-NameMatchesTerms $arq.Name $searchWords)) {
-                    continue
-                }
+                    $fileName = [System.IO.Path]::GetFileName($filePath)
+                    if (!(Test-NameMatchesTerms $fileName $SearchWords)) { continue }
 
-                $totalEncontrados++
-                $item = [PSCustomObject]@{
-                    Name             = $arq.Name
-                    FullName         = $arq.FullName
-                    DirectoryName    = $arq.DirectoryName
-                    LastWriteTime    = $arq.LastWriteTime
-                    LastWriteTimeStr = $arq.LastWriteTime.ToString("dd/MM/yyyy HH:mm")
-                    Length           = $arq.Length
-                    SizeStr          = (Format-FileSizeLocal $arq.Length)
+                    $fi = [System.IO.FileInfo]::new($filePath)
+                    $item = [PSCustomObject]@{
+                        Name             = $fi.Name
+                        FullName         = $fi.FullName
+                        DirectoryName    = $fi.DirectoryName
+                        LastWriteTime    = $fi.LastWriteTime
+                        LastWriteTimeStr = $fi.LastWriteTime.ToString("dd/MM/yyyy HH:mm")
+                        Length           = $fi.Length
+                        SizeStr          = (Format-FileSizeLocal $fi.Length)
+                    }
+                    $Sync.Queue.Enqueue($item)
                 }
+            } catch {}
 
-                $lstResults.Items.Add($item)
-
-                if ($totalEncontrados % 10 -eq 0) {
-                    $txtResultCount.Text = "$totalEncontrados arquivo(s) encontrado(s)"
-                    [System.Windows.Forms.Application]::DoEvents()
-                }
+            if ($Recursivo -and !$Sync.CancelRequested) {
+                try {
+                    $subDirs = @([System.IO.Directory]::EnumerateDirectories($currentDir))
+                    for ($idx = $subDirs.Count - 1; $idx -ge 0; $idx--) {
+                        if ($Sync.CancelRequested) { break }
+                        $dirStack.Push($subDirs[$idx])
+                    }
+                } catch {}
             }
         }
     }
+} catch {
+    $Sync.ErrorMessage = $_.Exception.Message
+} finally {
+    $Sync.IsRunning = $false
+}
+'@
 
-    # Re-aplica a ordenacao ativa se houver
-    if (![string]::IsNullOrEmpty($script:lastSortProperty)) {
-        $view = [System.Windows.Data.CollectionViewSource]::GetDefaultView($lstResults.Items)
-        if ($view) {
-            $view.SortDescriptions.Clear()
-            $view.SortDescriptions.Add([System.ComponentModel.SortDescription]::new($script:lastSortProperty, $script:lastSortDirection))
-            $view.Refresh()
-        }
+    $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [System.Management.Automation.PowerShell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($workerParamHeader + "`r`n" + $helperDefs + "`r`n" + $workerBody)
+    [void]$ps.AddArgument($diretorios)
+    [void]$ps.AddArgument($recursivo)
+    [void]$ps.AddArgument($searchWords)
+    [void]$ps.AddArgument($extensoesValidas)
+    [void]$ps.AddArgument($baseWorkDir)
+    [void]$ps.AddArgument($sync)
+
+    $handle = $ps.BeginInvoke()
+    $script:activeSearchJob = @{
+        Ps     = $ps
+        Rs     = $rs
+        Handle = $handle
     }
 
-    $btnSearch.IsEnabled = $true
-    $btnSearch.Content = "PESQUISAR"
-    $txtResultCount.Text = "$totalEncontrados arquivo(s) encontrado(s)"
-
-    if ($pastasInacessiveis.Count -gt 0) {
-        $txtStatus.Text = "Busca concluida ($totalEncontrados encontrados). Aviso: $($pastasInacessiveis.Count) pasta(s) nao acessivel(is)."
-    } else {
-        $txtStatus.Text = "Busca concluida com sucesso em $($diretorios.Count) diretorio(s)."
-    }
+    $script:searchTimer.Start()
 }
 
 $btnSearch.Add_Click($ExecutarBusca)
+$btnStop.Add_Click($InterromperBusca)
+
+$window.Add_PreviewKeyDown({
+    param($sender, $e)
+    if ($e.Key -eq [System.Windows.Input.Key]::Escape -and $script:isSearching) {
+        & $InterromperBusca
+        $e.Handled = $true
+    }
+})
+
+$window.Add_Closing({
+    if ($script:isSearching) {
+        & $InterromperBusca
+    }
+    $script:searchTimer.Stop()
+    Sweep-CompletedSearchJobs $true
+})
 
 $txtSearch.Add_KeyDown({
     param($sender, $e)
